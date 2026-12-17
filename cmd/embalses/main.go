@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"io"
 	"os"
 	"os/signal"
 	"runtime/debug"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/AbrahamCete/embalses-cli/internal/cli"
 	"github.com/AbrahamCete/embalses-cli/internal/embalses"
+	"github.com/AbrahamCete/embalses-cli/internal/mcp"
 )
 
 var version = "dev"
@@ -40,13 +42,17 @@ func main() {
 		}
 	}
 
+	resolvedVersion := resolveVersion()
 	app := &cli.App{
-		Version:   resolveVersion(),
+		Version:   resolvedVersion,
 		Client:    embalses.NewClient(opts...),
 		ConfigErr: configErr,
 		Stdin:     os.Stdin,
 		Stdout:    os.Stdout,
 		Stderr:    os.Stderr,
+		RunMCP: func(ctx context.Context, client *embalses.Client, in io.Reader, out io.Writer) error {
+			return mcp.ServeStdio(ctx, client, resolvedVersion, in, out)
+		},
 	}
 	os.Exit(app.Run(ctx, os.Args[1:]))
 }
