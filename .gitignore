@@ -1,0 +1,12 @@
+# Binaries and build artifacts
+/embalses
+/dist/
+*.exe
+*.test
+*.out
+coverage.txt
+
+# Editor and OS files
+.DS_Store
+.idea/
+.vscode/
