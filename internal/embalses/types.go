@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/big"
 	"strconv"
 	"strings"
 )
@@ -64,7 +65,8 @@ func (n NullableFloat) Ptr() *float64 {
 	return &v
 }
 
-// NullableInt64 unmarshals a JSON integer (or epoch ms float) or null without fabricating 0.
+// NullableInt64 unmarshals an exact JSON integer (including exact integral decimals/exponents
+// within int64 range) or null without fabricating 0 or losing precision via float64 (L04).
 type NullableInt64 struct {
 	Value int64
 	Valid bool
@@ -77,22 +79,51 @@ func (n *NullableInt64) UnmarshalJSON(data []byte) error {
 		n.Valid = false
 		return nil
 	}
+	v, err := ParseExactJSONInt64(trimmed)
+	if err != nil {
+		return err
+	}
+	n.Value = v
+	n.Valid = true
+	return nil
+}
+
+// ParseExactJSONInt64 parses a JSON number token strictly as an exact int64 without
+// float64 rounding loss, underflow-to-zero, or overflow wrap (L04).
+func ParseExactJSONInt64(trimmed []byte) (int64, error) {
+	if len(trimmed) == 0 || len(trimmed) > 64 {
+		return 0, fmt.Errorf("invalid integer token")
+	}
+	if trimmed[0] == '"' || trimmed[0] == '{' || trimmed[0] == '[' || trimmed[0] == 't' || trimmed[0] == 'f' || trimmed[0] == '+' {
+		return 0, fmt.Errorf("expected JSON integer")
+	}
 	if !bytes.ContainsAny(trimmed, ".eE") {
 		v, err := strconv.ParseInt(string(trimmed), 10, 64)
 		if err != nil {
-			return fmt.Errorf("invalid integer value: %w", err)
+			return 0, fmt.Errorf("integer out of range")
 		}
-		n.Value = v
-		n.Valid = true
-		return nil
+		return v, nil
 	}
-	var f float64
-	if err := json.Unmarshal(trimmed, &f); err != nil || math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f {
-		return fmt.Errorf("invalid integer value")
+	// Reject absurd exponents before big.Rat parsing to keep CPU/memory strictly bounded.
+	s := string(trimmed)
+	if idx := strings.IndexAny(s, "eE"); idx >= 0 {
+		exp, err := strconv.Atoi(s[idx+1:])
+		if err != nil || exp < -30 || exp > 30 {
+			return 0, fmt.Errorf("exponent out of bounds")
+		}
 	}
-	n.Value = int64(f)
-	n.Valid = true
-	return nil
+	rat, ok := new(big.Rat).SetString(s)
+	if !ok {
+		return 0, fmt.Errorf("invalid numeric token")
+	}
+	if !rat.IsInt() {
+		return 0, fmt.Errorf("non-integral numeric value")
+	}
+	num := rat.Num()
+	if !num.IsInt64() {
+		return 0, fmt.Errorf("integer out of int64 range")
+	}
+	return num.Int64(), nil
 }
 
 // ValidationError signals invalid caller arguments or configuration (CLI exit code 2).
@@ -168,7 +199,8 @@ func (e *UpstreamError) Error() string {
 func (e *UpstreamError) Unwrap() error { return e.Err }
 
 // Reservoir represents the latest MITECO weekly bulletin snapshot for one Spanish reservoir.
-// Energy fields are omitted for non-hydroelectric (Consuntivo) reservoirs.
+// Stored energy fields (GWh) are emitted whenever the reservoir reports a positive energy
+// capacity (energia_total > 0), regardless of whether Uso is Consuntivo or Hidroeléctrico (H02).
 type Reservoir struct {
 	ID              int      `json:"id"`
 	Name            string   `json:"name"`
@@ -189,6 +221,11 @@ type Reservoir struct {
 	BulletinDate    string   `json:"bulletin_date"`
 	BulletinYear    int      `json:"bulletin_year"`
 	BulletinWeek    int      `json:"bulletin_week"`
+
+	// Unrounded raw values retained internally for accurate multi-year averaging (L05).
+	rawWaterActual    float64
+	rawWaterTotal     float64
+	rawReservePercent float64
 }
 
 // BasinSummary aggregates reserve statistics across one Spanish river basin (ámbito).
@@ -212,7 +249,7 @@ type UseBreakdown struct {
 	ReservePercent float64 `json:"reserve_percent"`
 }
 
-// NationalSummary aggregates current reserves across Spain (or a filtered basin).
+// NationalSummary aggregates current reserves across peninsular Spain (or a filtered basin).
 type NationalSummary struct {
 	Scope          string                  `json:"scope"`
 	BasinID        int                     `json:"basin_id,omitempty"`
@@ -241,54 +278,85 @@ type ListOptions struct {
 
 // HistoryOptions controls weekly historical series retrieval from Embalses_Total.
 type HistoryOptions struct {
-	Weeks int    // max latest weeks to return (default 52 when From/To are empty; 0 = all within From/To)
+	Weeks int    // max latest weeks to return (default 52; 0 = all within range)
 	From  string // optional YYYY-MM-DD inclusive lower bound
 	To    string // optional YYYY-MM-DD inclusive upper bound
 }
 
+// ReservoirRef identifies a reservoir for history queries, including historical-only IDs (M05).
+type ReservoirRef struct {
+	ID                int    `json:"id"`
+	Name              string `json:"name,omitempty"`
+	BasinID           int    `json:"basin_id,omitempty"`
+	BasinName         string `json:"basin_name,omitempty"`
+	InCurrentBulletin bool   `json:"in_current_bulletin"`
+}
+
 // HistoryPoint is one deduplicated weekly observation for a reservoir.
 type HistoryPoint struct {
-	Date           string   `json:"date"`
-	BulletinYear   int      `json:"bulletin_year"`
-	BulletinWeek   int      `json:"bulletin_week"`
-	WaterActualHm3 float64  `json:"water_actual_hm3"`
-	WaterTotalHm3  float64  `json:"water_total_hm3"`
-	ReservePercent float64  `json:"reserve_percent"`
-	WeeklyDeltaHm3 *float64 `json:"weekly_delta_hm3,omitempty"`
+	Date                  string   `json:"date"`
+	BulletinYear          int      `json:"bulletin_year"`
+	BulletinWeek          int      `json:"bulletin_week"`
+	WaterActualHm3        float64  `json:"water_actual_hm3"`
+	WaterTotalHm3         float64  `json:"water_total_hm3"`
+	ReservePercent        *float64 `json:"reserve_percent,omitempty"`
+	ComputedPercent       *float64 `json:"computed_percent,omitempty"`
+	WeeklyDeltaHm3        *float64 `json:"weekly_delta_hm3,omitempty"`
+	InconsistentSourceRow bool     `json:"inconsistent_source_row,omitempty"`
+	QualityNotes          []string `json:"quality_notes,omitempty"`
+
+	// Unrounded raw values retained internally for exact equality & L05 averaging.
+	rawActual float64
+	rawTotal  float64
+	rawPct    float64
+	hasRawPct bool
+	rawDelta  float64
+	hasDelta  bool
 }
 
 // ReservoirHistory wraps a reservoir's deduplicated weekly time series.
 type ReservoirHistory struct {
-	Reservoir        Reservoir      `json:"reservoir"`
-	Count            int            `json:"count"`
-	DuplicatesMerged int            `json:"duplicates_merged,omitempty"`
-	Points           []HistoryPoint `json:"points"`
-	Source           string         `json:"source"`
+	Reservoir           ReservoirRef   `json:"reservoir"`
+	Count               int            `json:"count"`
+	DuplicatesMerged    int            `json:"duplicates_merged,omitempty"`
+	DataQualityWarnings []string       `json:"data_quality_warnings,omitempty"`
+	Points              []HistoryPoint `json:"points"`
+	Source              string         `json:"source"`
 }
 
 // YearPoint records a reservoir's reserve during the same bulletin week of a prior year.
 type YearPoint struct {
-	Year           int     `json:"year"`
-	Date           string  `json:"date"`
-	BulletinWeek   int     `json:"bulletin_week"`
-	WaterActualHm3 float64 `json:"water_actual_hm3"`
-	WaterTotalHm3  float64 `json:"water_total_hm3"`
-	ReservePercent float64 `json:"reserve_percent"`
+	Year                  int      `json:"year"`
+	Date                  string   `json:"date"`
+	BulletinWeek          int      `json:"bulletin_week"`
+	WaterActualHm3        float64  `json:"water_actual_hm3"`
+	WaterTotalHm3         float64  `json:"water_total_hm3"`
+	ReservePercent        *float64 `json:"reserve_percent,omitempty"`
+	ComputedPercent       *float64 `json:"computed_percent,omitempty"`
+	InconsistentSourceRow bool     `json:"inconsistent_source_row,omitempty"`
+	QualityNotes          []string `json:"quality_notes,omitempty"`
+
+	rawActual float64
+	rawPct    float64
 }
 
 // YearComparison compares a reservoir's current bulletin week against the same week in prior years.
+// Source rows with contradictory volume/percentage ratios are excluded from derived means and
+// surfaced explicitly in ExcludedYears and DataQualityWarnings (H03).
 type YearComparison struct {
-	Reservoir        Reservoir   `json:"reservoir"`
-	BulletinWeek     int         `json:"bulletin_week"`
-	YearsRequested   int         `json:"years_requested"`
-	PriorYears       []YearPoint `json:"prior_years"`
-	PrevYearDeltaHm3 *float64    `json:"prev_year_delta_hm3,omitempty"`
-	PrevYearDeltaPct *float64    `json:"prev_year_delta_pp,omitempty"`
-	MeanWaterHm3     *float64    `json:"mean_water_hm3,omitempty"`
-	MeanReservePct   *float64    `json:"mean_reserve_percent,omitempty"`
-	VsMeanDeltaHm3   *float64    `json:"vs_mean_delta_hm3,omitempty"`
-	VsMeanDeltaPct   *float64    `json:"vs_mean_delta_pp,omitempty"`
-	Source           string      `json:"source"`
+	Reservoir           Reservoir   `json:"reservoir"`
+	BulletinWeek        int         `json:"bulletin_week"`
+	YearsRequested      int         `json:"years_requested"`
+	PriorYears          []YearPoint `json:"prior_years"`
+	ExcludedYears       []YearPoint `json:"excluded_inconsistent_years,omitempty"`
+	DataQualityWarnings []string    `json:"data_quality_warnings,omitempty"`
+	PrevYearDeltaHm3    *float64    `json:"prev_year_delta_hm3,omitempty"`
+	PrevYearDeltaPct    *float64    `json:"prev_year_delta_pp,omitempty"`
+	MeanWaterHm3        *float64    `json:"mean_water_hm3,omitempty"`
+	MeanReservePct      *float64    `json:"mean_reserve_percent,omitempty"`
+	VsMeanDeltaHm3      *float64    `json:"vs_mean_delta_hm3,omitempty"`
+	VsMeanDeltaPct      *float64    `json:"vs_mean_delta_pp,omitempty"`
+	Source              string      `json:"source"`
 }
 
 // --- Raw ArcGIS REST payloads ---
@@ -302,7 +370,13 @@ type rawArcGISError struct {
 type rawQueryResponse struct {
 	Error                 *rawArcGISError `json:"error"`
 	ExceededTransferLimit bool            `json:"exceededTransferLimit"`
-	Features              []rawFeature    `json:"features"`
+	Features              *[]rawFeature   `json:"features"`
+}
+
+type rawLayerMetadata struct {
+	Error          *rawArcGISError `json:"error"`
+	ObjectIDField  string          `json:"objectIdField"`
+	MaxRecordCount int             `json:"maxRecordCount"`
 }
 
 type rawFeature struct {

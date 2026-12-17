@@ -142,7 +142,7 @@ func renderReservoirHuman(w io.Writer, r embalses.Reservoir) error {
 	if r.WeeklyDeltaHm3 != nil || r.WeeklyDeltaPct != nil {
 		fmt.Fprintf(&buf, "Weekly Δ:   %s (%s)\n", formatSigned(r.WeeklyDeltaHm3, 2, "hm³"), formatSigned(r.WeeklyDeltaPct, 2, "pp"))
 	}
-	if r.Hydroelectric && (r.EnergyActualGWh != nil || r.EnergyTotalGWh != nil) {
+	if r.EnergyActualGWh != nil || r.EnergyTotalGWh != nil {
 		actual := "n/a"
 		if r.EnergyActualGWh != nil {
 			actual = fmt.Sprintf("%.2f", *r.EnergyActualGWh)
@@ -166,14 +166,33 @@ func renderReservoirHuman(w io.Writer, r embalses.Reservoir) error {
 
 func renderHistoryHuman(w io.Writer, h *embalses.ReservoirHistory) error {
 	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "History: %s (id=%d, %s) — %d weekly bulletins\n",
-		sanitizeText(h.Reservoir.Name), h.Reservoir.ID, sanitizeText(h.Reservoir.BasinName), h.Count)
-	fmt.Fprintf(&buf, "%-10s  %-6s  %9s  %9s  %7s  %9s\n", "DATE(UTC)", "WEEK", "ACTUAL", "CAPACITY", "RESERVE", "Δ(hm³)")
+	name := sanitizeText(h.Reservoir.Name)
+	if name == "" {
+		name = fmt.Sprintf("Reservoir %d", h.Reservoir.ID)
+	}
+	basin := sanitizeText(h.Reservoir.BasinName)
+	if basin != "" {
+		fmt.Fprintf(&buf, "History: %s (id=%d, %s) — %d weekly bulletins\n", name, h.Reservoir.ID, basin, h.Count)
+	} else {
+		fmt.Fprintf(&buf, "History: %s (id=%d) — %d weekly bulletins\n", name, h.Reservoir.ID, h.Count)
+	}
+	for _, warn := range h.DataQualityWarnings {
+		fmt.Fprintf(&buf, "Warning: %s\n", sanitizeText(warn))
+	}
+	fmt.Fprintf(&buf, "%-10s  %-7s  %9s  %9s  %8s  %9s\n", "DATE(UTC)", "WEEK", "ACTUAL", "CAPACITY", "RESERVE", "Δ(hm³)")
 	for _, pt := range h.Points {
-		fmt.Fprintf(&buf, "%-10s  %4dW%02d  %9.2f  %9.2f  %6.2f%%  %9s\n",
+		pctStr := "n/a"
+		if pt.ReservePercent != nil {
+			pctStr = fmt.Sprintf("%6.2f%%", *pt.ReservePercent)
+		}
+		flag := ""
+		if pt.InconsistentSourceRow {
+			flag = " *"
+		}
+		fmt.Fprintf(&buf, "%-10s  %4dW%02d  %9.2f  %9.2f  %8s  %9s%s\n",
 			sanitizeText(pt.Date), pt.BulletinYear, pt.BulletinWeek,
-			pt.WaterActualHm3, pt.WaterTotalHm3, pt.ReservePercent,
-			formatSigned(pt.WeeklyDeltaHm3, 2, ""),
+			pt.WaterActualHm3, pt.WaterTotalHm3, pctStr,
+			formatSigned(pt.WeeklyDeltaHm3, 2, ""), flag,
 		)
 	}
 	_, err := w.Write(buf.Bytes())
@@ -199,10 +218,30 @@ func renderCompareHuman(w io.Writer, c *embalses.YearComparison) error {
 			formatSigned(c.VsMeanDeltaHm3, 2, "hm³"),
 			formatSigned(c.VsMeanDeltaPct, 2, "pp"))
 	}
-	fmt.Fprintf(&buf, "\n%-6s  %-10s  %9s  %9s  %7s\n", "YEAR", "DATE(UTC)", "ACTUAL", "CAPACITY", "RESERVE")
-	for _, yp := range c.PriorYears {
-		fmt.Fprintf(&buf, "%-6d  %-10s  %9.2f  %9.2f  %6.2f%%\n",
-			yp.Year, sanitizeText(yp.Date), yp.WaterActualHm3, yp.WaterTotalHm3, yp.ReservePercent)
+	for _, warn := range c.DataQualityWarnings {
+		fmt.Fprintf(&buf, "Warning: %s\n", sanitizeText(warn))
+	}
+	if len(c.PriorYears) > 0 {
+		fmt.Fprintf(&buf, "\n%-6s  %-10s  %9s  %9s  %7s\n", "YEAR", "DATE(UTC)", "ACTUAL", "CAPACITY", "RESERVE")
+		for _, yp := range c.PriorYears {
+			pctStr := "n/a"
+			if yp.ReservePercent != nil {
+				pctStr = fmt.Sprintf("%6.2f%%", *yp.ReservePercent)
+			}
+			fmt.Fprintf(&buf, "%-6d  %-10s  %9.2f  %9.2f  %7s\n",
+				yp.Year, sanitizeText(yp.Date), yp.WaterActualHm3, yp.WaterTotalHm3, pctStr)
+		}
+	}
+	if len(c.ExcludedYears) > 0 {
+		fmt.Fprintln(&buf, "\nExcluded inconsistent source years:")
+		for _, yp := range c.ExcludedYears {
+			pctStr := "n/a"
+			if yp.ReservePercent != nil {
+				pctStr = fmt.Sprintf("%.2f%%", *yp.ReservePercent)
+			}
+			fmt.Fprintf(&buf, "  %d (%s): %.2f / %.2f hm³ (reported %s) — %s\n",
+				yp.Year, sanitizeText(yp.Date), yp.WaterActualHm3, yp.WaterTotalHm3, pctStr, sanitizeText(strings.Join(yp.QualityNotes, "; ")))
+		}
 	}
 	_, err := w.Write(buf.Bytes())
 	return err

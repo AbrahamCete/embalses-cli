@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -22,18 +23,22 @@ const (
 
 	defaultRequestTimeout = 20 * time.Second
 	defaultRetryDelay     = 300 * time.Millisecond
-	maxRetryAfterSleep    = 5 * time.Second
+	maxRetryAfterSeconds  = 5
 	defaultCacheTTL       = 10 * time.Minute
 	maxResponseBytes      = 16 << 20 // 16 MiB safety cap
 	maxRedirects          = 5
-	maxHistoryPages       = 8
+	maxSnapshotPages      = 8
+	maxHistoryPages       = 16
 	defaultUserAgent      = "embalses-cli/0.1"
 )
 
 const mapaOutFields = "EMBALSE_ID,embalse_nombre,ambito_id,ambito_nombre,agua_actual,agua_total,Porcentaje_Reserva,Variacion_Reserva,Variacion_Porcentaje,Uso,electrico_flag,energia_actual,energia_total,Porcentaje_Energia,fecha,Fecha_str,boletin_anyo,boletin_num"
 const totalOutFields = "EMBALSE_ID,embalse_nombre,ambito_id,ambito_nombre,agua_actual,agua_total,Porcentaje_Reserva,Variacion_Reserva,fecha,Fecha_str,boletin_anyo,boletin_num"
 
-var errRedirectPolicy = errors.New("redirect policy violation")
+var (
+	errRedirectPolicy = errors.New("redirect policy violation")
+	errMalformedURL   = errors.New("malformed upstream redirect URL")
+)
 
 // Client queries MITECO's public keyless ArcGIS REST services for Spain's reservoirs.
 type Client struct {
@@ -55,12 +60,15 @@ type Client struct {
 type Option func(*Client)
 
 // ValidateBaseURL validates an ArcGIS base URL (absolute http/https, valid host & port,
-// no credentials/userinfo, no query/fragment, no IPv6 zone scopes). When loopbackOnly is
-// true, only localhost, 127.0.0.1, or ::1 are accepted.
+// no credentials/userinfo, no query/fragment/empty delimiters, no IPv6 zone scopes).
+// When loopbackOnly is true, only localhost, 127.0.0.1, or ::1 are accepted (L08).
 func ValidateBaseURL(name, raw string, loopbackOnly bool) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", &ValidationError{Message: fmt.Sprintf("%s must not be empty", name)}
+	}
+	if strings.ContainsAny(trimmed, "?#") {
+		return "", &ValidationError{Message: fmt.Sprintf("invalid %s: query and fragment are not allowed in base URL", name)}
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
@@ -76,11 +84,15 @@ func ValidateBaseURL(name, raw string, loopbackOnly bool) (string, error) {
 	if u.User != nil {
 		return "", &ValidationError{Message: fmt.Sprintf("invalid %s: credentials/userinfo are not allowed in base URL", name)}
 	}
-	if u.RawQuery != "" || u.Fragment != "" {
+	if u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
 		return "", &ValidationError{Message: fmt.Sprintf("invalid %s: query and fragment are not allowed in base URL", name)}
 	}
 	if strings.Contains(u.Host, "%") {
 		return "", &ValidationError{Message: fmt.Sprintf("invalid %s: scoped IPv6 zone literals are not allowed", name)}
+	}
+	// Reject explicit empty port like "http://127.0.0.1:" (L08).
+	if strings.HasSuffix(u.Host, ":") {
+		return "", &ValidationError{Message: fmt.Sprintf("invalid %s: empty port is not allowed", name)}
 	}
 	if p := u.Port(); p != "" {
 		portNum, err := strconv.Atoi(p)
@@ -90,11 +102,14 @@ func ValidateBaseURL(name, raw string, loopbackOnly bool) (string, error) {
 	}
 	if loopbackOnly {
 		host := strings.ToLower(u.Hostname())
-		isLoopback := host == "localhost"
-		if addr, err := netip.ParseAddr(host); err == nil && addr.IsLoopback() {
-			isLoopback = true
+		allowed := host == "localhost" || host == "127.0.0.1" || host == "::1"
+		if !allowed {
+			if addr, err := netip.ParseAddr(host); err == nil {
+				unmapped := addr.Unmap()
+				allowed = unmapped == netip.MustParseAddr("127.0.0.1") || unmapped == netip.MustParseAddr("::1")
+			}
 		}
-		if !isLoopback {
+		if !allowed {
 			return "", &ValidationError{Message: fmt.Sprintf("%s only allows loopback hosts (localhost, 127.0.0.1, ::1)", name)}
 		}
 	}
@@ -184,10 +199,10 @@ func sameOriginCheckRedirect(req *http.Request, via []*http.Request) error {
 	orig := via[0].URL
 	next := req.URL
 	if strings.EqualFold(orig.Scheme, "https") && !strings.EqualFold(next.Scheme, "https") {
-		return fmt.Errorf("%w: blocked HTTPS downgrade redirect from %s", errRedirectPolicy, orig.Host)
+		return fmt.Errorf("%w: blocked HTTPS downgrade redirect", errRedirectPolicy)
 	}
 	if !strings.EqualFold(orig.Scheme, next.Scheme) || !sameOriginHostPort(orig, next) {
-		return fmt.Errorf("%w: blocked cross-origin redirect from %s://%s to %s://%s", errRedirectPolicy, orig.Scheme, orig.Host, next.Scheme, next.Host)
+		return fmt.Errorf("%w: blocked cross-origin redirect", errRedirectPolicy)
 	}
 	return nil
 }
@@ -231,7 +246,9 @@ func effectivePortNum(u *url.URL) (int, bool) {
 	}
 }
 
-// AllReservoirs fetches all current Spanish reservoirs from MITECO's Embalses_Mapa FeatureServer.
+// AllReservoirs fetches the complete current Spanish bulletin from MITECO's Embalses_Mapa,
+// paging to exhaustion if needed, enforcing consistent bulletin date/year/week, and rejecting
+// conflicting duplicate reservoir IDs before caching (M02).
 func (c *Client) AllReservoirs(ctx context.Context) ([]Reservoir, error) {
 	if c.configErr != nil {
 		return nil, c.configErr
@@ -256,32 +273,69 @@ func (c *Client) AllReservoirs(ctx context.Context) ([]Reservoir, error) {
 		c.mu.Unlock()
 	}
 
-	params := url.Values{
-		"where":          {"1=1"},
-		"outFields":      {mapaOutFields},
-		"returnGeometry": {"true"},
-		"outSR":          {"4326"},
-		"f":              {"json"},
+	rawFeats := make([]rawFeature, 0, 400)
+	offset := 0
+	for page := 0; page < maxSnapshotPages; page++ {
+		params := url.Values{
+			"where":          {"1=1"},
+			"outFields":      {mapaOutFields},
+			"returnGeometry": {"true"},
+			"outSR":          {"4326"},
+			"orderByFields":  {"EMBALSE_ID ASC"},
+			"f":              {"json"},
+		}
+		if offset > 0 {
+			params.Set("resultOffset", strconv.Itoa(offset))
+		}
+		resp, err := c.queryArcGIS(ctx, "/Embalses_Mapa/FeatureServer/0/query", "GET /Embalses_Mapa/FeatureServer/0/query", params)
+		if err != nil {
+			return nil, err
+		}
+		feats := *resp.Features
+		rawFeats = append(rawFeats, feats...)
+		if !resp.ExceededTransferLimit {
+			break
+		}
+		if len(feats) == 0 || page == maxSnapshotPages-1 {
+			return nil, &UpstreamError{Message: "incomplete MITECO Embalses_Mapa snapshot: transfer limit remained unresolved"}
+		}
+		offset += len(feats)
 	}
-	resp, err := c.queryArcGIS(ctx, "/Embalses_Mapa/FeatureServer/0/query", "GET /Embalses_Mapa/FeatureServer/0/query", params)
-	if err != nil {
-		return nil, err
-	}
-	if len(resp.Features) == 0 {
+	if len(rawFeats) == 0 {
 		return nil, &UpstreamError{Message: "malformed MITECO Embalses_Mapa response: zero features"}
 	}
 
-	out := make([]Reservoir, 0, len(resp.Features))
-	seen := make(map[int]struct{}, len(resp.Features))
-	for _, feat := range resp.Features {
+	byID := make(map[int]Reservoir, len(rawFeats))
+	var expectedDate string
+	var expectedYear, expectedWeek int
+	for _, feat := range rawFeats {
 		r, err := normalizeReservoir(feat)
 		if err != nil {
 			return nil, err
 		}
-		if _, dup := seen[r.ID]; dup {
+		if expectedDate == "" {
+			expectedDate = r.BulletinDate
+			expectedYear = r.BulletinYear
+			expectedWeek = r.BulletinWeek
+		} else if r.BulletinDate != expectedDate || r.BulletinYear != expectedYear || r.BulletinWeek != expectedWeek {
+			return nil, &UpstreamError{
+				Message: fmt.Sprintf("inconsistent MITECO snapshot bulletin dates: reservoir %d has %s (Y%d/W%d), expected %s (Y%d/W%d)",
+					r.ID, r.BulletinDate, r.BulletinYear, r.BulletinWeek, expectedDate, expectedYear, expectedWeek),
+			}
+		}
+		if prev, dup := byID[r.ID]; dup {
+			if !reservoirEquivalent(prev, r) {
+				return nil, &UpstreamError{
+					Message: fmt.Sprintf("conflicting duplicate EMBALSE_ID=%d in Embalses_Mapa snapshot (%.2f vs %.2f hm3)", r.ID, prev.WaterActualHm3, r.WaterActualHm3),
+				}
+			}
 			continue
 		}
-		seen[r.ID] = struct{}{}
+		byID[r.ID] = r
+	}
+
+	out := make([]Reservoir, 0, len(byID))
+	for _, r := range byID {
 		out = append(out, r)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
@@ -307,7 +361,10 @@ func (c *Client) Basins(ctx context.Context, search string) ([]BasinSummary, err
 	if err != nil {
 		return nil, err
 	}
-	basins := buildBasinSummaries(all)
+	basins, err := buildBasinSummaries(all)
+	if err != nil {
+		return nil, err
+	}
 	q := FoldText(search)
 	if q == "" {
 		return basins, nil
@@ -366,14 +423,14 @@ func (c *Client) ResolveBasin(ctx context.Context, query string) (BasinSummary, 
 	return BasinSummary{}, &AmbiguousMatchError{Kind: "basin", Query: q, TotalMatches: len(matches), Candidates: cands}
 }
 
-// Summary computes Spain's national water reserve summary, or one river basin's summary when basinQuery is set.
+// Summary computes peninsular Spain's national water reserve summary, or one river basin's summary.
 func (c *Client) Summary(ctx context.Context, basinQuery string) (*NationalSummary, error) {
 	all, err := c.AllReservoirs(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(basinQuery) == "" {
-		return buildNationalSummary("España", 0, all), nil
+		return buildNationalSummary("España (peninsular)", 0, all)
 	}
 	basin, err := c.ResolveBasin(ctx, basinQuery)
 	if err != nil {
@@ -385,7 +442,7 @@ func (c *Client) Summary(ctx context.Context, basinQuery string) (*NationalSumma
 			rows = append(rows, r)
 		}
 	}
-	return buildNationalSummary(basin.Name, basin.ID, rows), nil
+	return buildNationalSummary(basin.Name, basin.ID, rows)
 }
 
 // ListReservoirs filters and sorts the current reservoirs snapshot.
@@ -478,7 +535,7 @@ func (c *Client) ListReservoirs(ctx context.Context, opts ListOptions) ([]Reserv
 	return filtered, nil
 }
 
-// ResolveReservoir resolves a numeric EMBALSE_ID or accent-insensitive name to a single Reservoir.
+// ResolveReservoir resolves a numeric EMBALSE_ID or accent-insensitive name to a current Reservoir.
 func (c *Client) ResolveReservoir(ctx context.Context, query string) (Reservoir, error) {
 	q := strings.TrimSpace(query)
 	if q == "" {
@@ -494,7 +551,7 @@ func (c *Client) ResolveReservoir(ctx context.Context, query string) (Reservoir,
 				return cloneReservoir(r), nil
 			}
 		}
-		return Reservoir{}, &NotFoundError{Message: fmt.Sprintf("reservoir id %d not found in MITECO catalog", id)}
+		return Reservoir{}, &NotFoundError{Message: fmt.Sprintf("reservoir id %d not found in current MITECO bulletin", id)}
 	}
 
 	fq := FoldText(q)
@@ -547,27 +604,73 @@ func (c *Client) ResolveReservoir(ctx context.Context, query string) (Reservoir,
 	return Reservoir{}, &AmbiguousMatchError{Kind: "reservoir", Query: q, TotalMatches: total, Candidates: cands}
 }
 
+// ResolveHistoryTarget resolves a reservoir name or numeric ID for History queries.
+// Positive numeric IDs missing from the current Embalses_Mapa bulletin are still accepted
+// as historical-only targets so retired reservoirs (e.g. Castilseras ID 83) can be queried (M05).
+func (c *Client) ResolveHistoryTarget(ctx context.Context, query string) (ReservoirRef, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return ReservoirRef{}, &ValidationError{Message: "reservoir name or numeric ID is required"}
+	}
+	res, err := c.ResolveReservoir(ctx, q)
+	if err == nil {
+		return ReservoirRef{
+			ID:                res.ID,
+			Name:              res.Name,
+			BasinID:           res.BasinID,
+			BasinName:         res.BasinName,
+			InCurrentBulletin: true,
+		}, nil
+	}
+	var nf *NotFoundError
+	if errors.As(err, &nf) {
+		if id, parseErr := strconv.Atoi(q); parseErr == nil && id > 0 {
+			return ReservoirRef{ID: id, InCurrentBulletin: false}, nil
+		}
+	}
+	return ReservoirRef{}, err
+}
+
 // History retrieves a reservoir's deduplicated weekly historical series from Embalses_Total.
-func (c *Client) History(ctx context.Context, res Reservoir, opts HistoryOptions) (*ReservoirHistory, error) {
+// Validates date bounds BEFORE I/O (M06), pushes the UTC date range into ArcGIS `where` (H01),
+// and paginates until enough unique valid in-range dates (+ ties) or confirmed exhaustion.
+func (c *Client) History(ctx context.Context, ref ReservoirRef, opts HistoryOptions) (*ReservoirHistory, error) {
 	if c.configErr != nil {
 		return nil, c.configErr
 	}
-	if res.ID <= 0 {
+	if ref.ID <= 0 {
 		return nil, &ValidationError{Message: "reservoir ID must be a positive integer"}
 	}
 	if opts.Weeks < 0 || opts.Weeks > 2500 {
 		return nil, &ValidationError{Message: "weeks must be between 0 and 2500"}
 	}
-	where := fmt.Sprintf("EMBALSE_ID=%d", res.ID)
-	features, err := c.queryTotalPaginated(ctx, where, "fecha DESC", opts.Weeks)
+	fromTime, toTime, err := ValidateDateRange(opts.From, opts.To)
 	if err != nil {
 		return nil, err
 	}
-	return normalizeHistoryFeatures(res, features, opts)
+
+	clauses := []string{fmt.Sprintf("EMBALSE_ID=%d", ref.ID)}
+	if !fromTime.IsZero() {
+		clauses = append(clauses, fmt.Sprintf("fecha >= DATE '%s'", fromTime.Format("2006-01-02")))
+	}
+	if !toTime.IsZero() {
+		nextDay := toTime.AddDate(0, 0, 1)
+		clauses = append(clauses, fmt.Sprintf("fecha < DATE '%s'", nextDay.Format("2006-01-02")))
+	}
+	where := strings.Join(clauses, " AND ")
+
+	features, err := c.queryTotalHistory(ctx, where, opts.Weeks, fromTime, toTime)
+	if err != nil {
+		return nil, err
+	}
+	return normalizeHistoryFeatures(ref, features, opts, fromTime, toTime)
 }
 
 // CompareYears compares a reservoir's current bulletin week (boletin_num) against the
 // same bulletin week in the prior N years (1..35, default 10).
+// Source rows with inconsistent volume/percentage ratios are excluded from derived means and
+// surfaced explicitly in ExcludedYears and DataQualityWarnings (H03); unrounded values are
+// averaged before final rounding (L05); multiple distinct dates for one year/week fail (M04).
 func (c *Client) CompareYears(ctx context.Context, res Reservoir, years int) (*YearComparison, error) {
 	if c.configErr != nil {
 		return nil, c.configErr
@@ -585,86 +688,147 @@ func (c *Client) CompareYears(ctx context.Context, res Reservoir, years int) (*Y
 	minYear := res.BulletinYear - years
 	where := fmt.Sprintf("EMBALSE_ID=%d AND boletin_num=%d AND boletin_anyo>=%d AND boletin_anyo<%d",
 		res.ID, res.BulletinWeek, minYear, res.BulletinYear)
-	features, err := c.queryTotalPaginated(ctx, where, "boletin_anyo DESC", 0)
+	features, err := c.queryTotalHistory(ctx, where, 0, time.Time{}, time.Time{})
 	if err != nil {
 		return nil, err
 	}
 
-	// Deduplicate by year using normalizeHistoryFeatures.
-	hist, err := normalizeHistoryFeatures(res, features, HistoryOptions{})
+	ref := ReservoirRef{ID: res.ID, Name: res.Name, BasinID: res.BasinID, BasinName: res.BasinName, InCurrentBulletin: true}
+	hist, err := normalizeHistoryFeatures(ref, features, HistoryOptions{}, time.Time{}, time.Time{})
 	if err != nil {
 		return nil, err
 	}
 
-	priorByYear := make(map[int]YearPoint, len(hist.Points))
+	validByYear := make(map[int]YearPoint, len(hist.Points))
+	excludedByYear := make(map[int]YearPoint)
+	seenYearDate := make(map[int]string, len(hist.Points))
+
 	for _, pt := range hist.Points {
-		if pt.BulletinYear >= minYear && pt.BulletinYear < res.BulletinYear {
-			priorByYear[pt.BulletinYear] = YearPoint{
-				Year:           pt.BulletinYear,
-				Date:           pt.Date,
-				BulletinWeek:   pt.BulletinWeek,
-				WaterActualHm3: pt.WaterActualHm3,
-				WaterTotalHm3:  pt.WaterTotalHm3,
-				ReservePercent: pt.ReservePercent,
+		// M04: Enforce exact bulletin week and year bounds on returned rows.
+		if pt.BulletinWeek != res.BulletinWeek || pt.BulletinYear < minYear || pt.BulletinYear >= res.BulletinYear {
+			return nil, &UpstreamError{
+				Message: fmt.Sprintf("compare response returned unexpected year/week Y%d/W%d (expected %d<=Y<%d, W%d)",
+					pt.BulletinYear, pt.BulletinWeek, minYear, res.BulletinYear, res.BulletinWeek),
 			}
 		}
+		if prevDate, exists := seenYearDate[pt.BulletinYear]; exists && prevDate != pt.Date {
+			return nil, &UpstreamError{
+				Message: fmt.Sprintf("conflicting multiple dates (%s and %s) for reservoir %d year %d week %d",
+					prevDate, pt.Date, res.ID, pt.BulletinYear, pt.BulletinWeek),
+			}
+		}
+		seenYearDate[pt.BulletinYear] = pt.Date
+
+		yp := YearPoint{
+			Year:                  pt.BulletinYear,
+			Date:                  pt.Date,
+			BulletinWeek:          pt.BulletinWeek,
+			WaterActualHm3:        pt.WaterActualHm3,
+			WaterTotalHm3:         pt.WaterTotalHm3,
+			ReservePercent:        pt.ReservePercent,
+			ComputedPercent:       pt.ComputedPercent,
+			InconsistentSourceRow: pt.InconsistentSourceRow,
+			QualityNotes:          pt.QualityNotes,
+			rawActual:             pt.rawActual,
+			rawPct:                pt.rawPct,
+		}
+		if pt.InconsistentSourceRow || pt.ReservePercent == nil {
+			excludedByYear[pt.BulletinYear] = yp
+		} else {
+			validByYear[pt.BulletinYear] = yp
+		}
 	}
-	prior := make([]YearPoint, 0, len(priorByYear))
-	for _, yp := range priorByYear {
+
+	prior := make([]YearPoint, 0, len(validByYear))
+	for _, yp := range validByYear {
 		prior = append(prior, yp)
 	}
 	sort.Slice(prior, func(i, j int) bool { return prior[i].Year > prior[j].Year })
-	if len(prior) == 0 {
+
+	excluded := make([]YearPoint, 0, len(excludedByYear))
+	for _, yp := range excludedByYear {
+		excluded = append(excluded, yp)
+	}
+	sort.Slice(excluded, func(i, j int) bool { return excluded[i].Year > excluded[j].Year })
+
+	if len(prior) == 0 && len(excluded) == 0 {
 		return nil, &NotFoundError{Message: fmt.Sprintf("no prior-year week-%d records found for reservoir %d (%s)", res.BulletinWeek, res.ID, res.Name)}
 	}
 
-	var sumWater, sumPct float64
-	for _, yp := range prior {
-		sumWater += yp.WaterActualHm3
-		sumPct += yp.ReservePercent
+	var warnings []string
+	if len(excluded) > 0 {
+		yrs := make([]string, len(excluded))
+		for i, e := range excluded {
+			yrs[i] = strconv.Itoa(e.Year)
+		}
+		warnings = append(warnings, fmt.Sprintf("excluded %d inconsistent prior-year observation(s) from mean/anomaly calculations (years: %s)", len(excluded), strings.Join(yrs, ", ")))
 	}
-	meanWater, _ := safeRound(sumWater/float64(len(prior)), 2)
-	meanPct, _ := safeRound(sumPct/float64(len(prior)), 2)
-	vsMeanWater, _ := safeRound(res.WaterActualHm3-meanWater, 2)
-	vsMeanPct, _ := safeRound(res.ReservePercent-meanPct, 2)
 
 	cmp := &YearComparison{
-		Reservoir:      cloneReservoir(res),
-		BulletinWeek:   res.BulletinWeek,
-		YearsRequested: years,
-		PriorYears:     prior,
-		MeanWaterHm3:   &meanWater,
-		MeanReservePct: &meanPct,
-		VsMeanDeltaHm3: &vsMeanWater,
-		VsMeanDeltaPct: &vsMeanPct,
-		Source:         sourceMITECO,
+		Reservoir:           cloneReservoir(res),
+		BulletinWeek:        res.BulletinWeek,
+		YearsRequested:      years,
+		PriorYears:          prior,
+		ExcludedYears:       excluded,
+		DataQualityWarnings: warnings,
+		Source:              sourceMITECO,
 	}
-	if prev, ok := priorByYear[res.BulletinYear-1]; ok {
-		dw, _ := safeRound(res.WaterActualHm3-prev.WaterActualHm3, 2)
-		dp, _ := safeRound(res.ReservePercent-prev.ReservePercent, 2)
+
+	if len(prior) > 0 {
+		// L05: Aggregate unrounded validated values, then round final outputs once.
+		var sumWater, sumPct float64
+		for _, yp := range prior {
+			sumWater += yp.rawActual
+			sumPct += yp.rawPct
+		}
+		meanWaterRaw := sumWater / float64(len(prior))
+		meanPctRaw := sumPct / float64(len(prior))
+		meanWater, ok1 := safeRound(meanWaterRaw, 2)
+		meanPct, ok2 := safeRound(meanPctRaw, 2)
+		vsMeanWater, ok3 := safeRound(res.rawWaterActual-meanWaterRaw, 2)
+		vsMeanPct, ok4 := safeRound(res.rawReservePercent-meanPctRaw, 2)
+		if !ok1 || !ok2 || !ok3 || !ok4 {
+			return nil, &UpstreamError{Message: fmt.Sprintf("comparison statistics overflowed for reservoir %d", res.ID)}
+		}
+		cmp.MeanWaterHm3 = &meanWater
+		cmp.MeanReservePct = &meanPct
+		cmp.VsMeanDeltaHm3 = &vsMeanWater
+		cmp.VsMeanDeltaPct = &vsMeanPct
+	}
+
+	if prev, ok := validByYear[res.BulletinYear-1]; ok {
+		dw, ok1 := safeRound(res.rawWaterActual-prev.rawActual, 2)
+		dp, ok2 := safeRound(res.rawReservePercent-prev.rawPct, 2)
+		if !ok1 || !ok2 {
+			return nil, &UpstreamError{Message: fmt.Sprintf("previous-year delta overflowed for reservoir %d", res.ID)}
+		}
 		cmp.PrevYearDeltaHm3 = &dw
 		cmp.PrevYearDeltaPct = &dp
 	}
 	return cmp, nil
 }
 
-func (c *Client) queryTotalPaginated(ctx context.Context, where, orderBy string, targetUniqueWeeks int) ([]rawFeature, error) {
+// queryTotalHistory paginates Embalses_Total until either confirmed exhaustion or
+// strictly MORE than targetUniqueWeeks unique in-range dates have been seen (so all
+// duplicate ties on the boundary cutoff date are guaranteed captured, H01).
+// Fails with *UpstreamError if transfer limit remains unresolved after maxHistoryPages or no progress.
+func (c *Client) queryTotalHistory(ctx context.Context, where string, targetUniqueWeeks int, fromTime, toTime time.Time) ([]rawFeature, error) {
 	all := make([]rawFeature, 0, 128)
+	uniqueDates := make(map[string]struct{}, 64)
 	offset := 0
 	for page := 0; page < maxHistoryPages; page++ {
 		params := url.Values{
 			"where":          {where},
 			"outFields":      {totalOutFields},
-			"orderByFields":  {orderBy},
+			"orderByFields":  {"fecha DESC"},
 			"returnGeometry": {"false"},
 			"f":              {"json"},
 		}
 		if offset > 0 {
 			params.Set("resultOffset", strconv.Itoa(offset))
 		}
-		// Fetch generous cushion (3x target weeks, min 120) to absorb MITECO duplicate rows cleanly.
-		if targetUniqueWeeks > 0 && page == 0 {
-			want := targetUniqueWeeks * 3
+		if targetUniqueWeeks > 0 {
+			want := targetUniqueWeeks*3 + 16
 			if want < 120 {
 				want = 120
 			}
@@ -677,14 +841,35 @@ func (c *Client) queryTotalPaginated(ctx context.Context, where, orderBy string,
 		if err != nil {
 			return nil, err
 		}
-		all = append(all, resp.Features...)
-		if !resp.ExceededTransferLimit || len(resp.Features) == 0 {
+		feats := *resp.Features
+		all = append(all, feats...)
+
+		for _, f := range feats {
+			ts, ds, ok := parseBulletinDateUTC(f.Attributes.Fecha, f.Attributes.FechaStr)
+			if !ok {
+				continue
+			}
+			if !fromTime.IsZero() && ts.Before(fromTime) {
+				continue
+			}
+			if !toTime.IsZero() && ts.After(toTime) {
+				continue
+			}
+			uniqueDates[ds] = struct{}{}
+		}
+
+		if !resp.ExceededTransferLimit {
 			break
 		}
-		if targetUniqueWeeks > 0 && len(all) >= targetUniqueWeeks*3 {
+		// Only stop early when we have seen STRICTLY more than targetUniqueWeeks unique dates,
+		// ensuring all same-date ties at the cutoff boundary have already been fetched.
+		if targetUniqueWeeks > 0 && len(uniqueDates) > targetUniqueWeeks {
 			break
 		}
-		offset += len(resp.Features)
+		if len(feats) == 0 || page == maxHistoryPages-1 {
+			return nil, &UpstreamError{Message: "incomplete MITECO Embalses_Total query: transfer limit remained unresolved"}
+		}
+		offset += len(feats)
 	}
 	return all, nil
 }
@@ -694,6 +879,10 @@ func (c *Client) queryArcGIS(ctx context.Context, path, routeLabel string, param
 	body, err := c.doGet(ctx, rawURL, routeLabel)
 	if err != nil {
 		return nil, err
+	}
+	// M03: Reject invalid UTF-8 bytes in upstream JSON instead of accepting replacement characters.
+	if !utf8.Valid(body) {
+		return nil, &UpstreamError{Message: fmt.Sprintf("invalid UTF-8 in ArcGIS response (%s)", routeLabel)}
 	}
 	var resp rawQueryResponse
 	if err := json.Unmarshal(body, &resp); err != nil {
@@ -708,6 +897,9 @@ func (c *Client) queryArcGIS(ctx context.Context, path, routeLabel string, param
 			StatusCode: resp.Error.Code,
 			Message:    fmt.Sprintf("MITECO ArcGIS error on %s (code %d): %s", routeLabel, resp.Error.Code, msg),
 		}
+	}
+	if resp.Features == nil {
+		return nil, &UpstreamError{Message: fmt.Sprintf("malformed ArcGIS response (%s): missing features array", routeLabel)}
 	}
 	return &resp, nil
 }
@@ -739,9 +931,13 @@ func (c *Client) doGet(ctx context.Context, rawURL, routeLabel string) ([]byte, 
 				return nil, &UpstreamError{Message: fmt.Sprintf("request timed out or canceled (%s): %v", routeLabel, ctx.Err()), Err: ctx.Err()}
 			}
 			if errors.Is(err, errRedirectPolicy) {
-				return nil, &UpstreamError{Message: sanitizeURLError(err), Err: errRedirectPolicy}
+				return nil, &UpstreamError{Message: fmt.Sprintf("redirect blocked (%s): %v", routeLabel, errRedirectPolicy), Err: errRedirectPolicy}
 			}
-			lastErr = &UpstreamError{Message: fmt.Sprintf("network error calling %s: %s", routeLabel, sanitizeURLError(err))}
+			// M09: Malformed redirect Location fails url.Parse before CheckRedirect; never retry or echo raw Location URL!
+			if isMalformedRedirectLocationError(err) {
+				return nil, &UpstreamError{Message: fmt.Sprintf("malformed upstream redirect target (%s)", routeLabel), Err: errMalformedURL}
+			}
+			lastErr = &UpstreamError{Message: fmt.Sprintf("network error calling %s: %s", routeLabel, classifyTransportError(err))}
 			if attempt < maxAttempts {
 				if !sleepContext(ctx, c.retryDelay) {
 					return nil, &UpstreamError{Message: fmt.Sprintf("request timed out or canceled during retry backoff (%s): %v", routeLabel, ctx.Err()), Err: ctx.Err()}
@@ -786,7 +982,7 @@ func (c *Client) doGet(ctx context.Context, rawURL, routeLabel string) ([]byte, 
 				delay := c.retryDelay
 				if resp.StatusCode == http.StatusServiceUnavailable && retryAfterHeader != "" {
 					raDelay, ok := parseRetryAfter(retryAfterHeader, c.nowFunc())
-					if !ok || raDelay > maxRetryAfterSleep || !fitsInDeadline(ctx, raDelay) {
+					if !ok || !fitsInDeadline(ctx, raDelay) {
 						return nil, lastErr
 					}
 					delay = raDelay
@@ -807,7 +1003,7 @@ func (c *Client) doGet(ctx context.Context, rawURL, routeLabel string) ([]byte, 
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 		_ = resp.Body.Close()
 		if readErr != nil {
-			lastErr = &UpstreamError{Message: fmt.Sprintf("failed reading response body (%s): %v", routeLabel, readErr), StatusCode: resp.StatusCode, Err: readErr}
+			lastErr = &UpstreamError{Message: fmt.Sprintf("failed reading response body (%s): %s", routeLabel, classifyTransportError(readErr)), StatusCode: resp.StatusCode}
 			if attempt < maxAttempts {
 				if !sleepContext(ctx, c.retryDelay) {
 					return nil, &UpstreamError{Message: fmt.Sprintf("request timed out or canceled during retry backoff (%s): %v", routeLabel, ctx.Err()), Err: ctx.Err()}
@@ -827,22 +1023,77 @@ func (c *Client) doGet(ctx context.Context, rawURL, routeLabel string) ([]byte, 
 	return nil, lastErr
 }
 
-func sanitizeURLError(err error) string {
+// isMalformedRedirectLocationError detects net/http failures caused by unparseable Location headers (M09).
+func isMalformedRedirectLocationError(err error) bool {
 	var uerr *url.Error
 	if errors.As(err, &uerr) && uerr.Err != nil {
-		return uerr.Err.Error()
+		var innerURL *url.Error
+		if errors.As(uerr.Err, &innerURL) {
+			return true
+		}
+		msg := uerr.Err.Error()
+		if strings.Contains(msg, "failed to parse Location header") || strings.Contains(msg, "invalid URL escape") || strings.Contains(msg, "invalid port") {
+			return true
+		}
 	}
-	return err.Error()
+	return false
 }
 
+// classifyTransportError produces a safe diagnostic string without ever echoing raw URLs/credentials (M09).
+func classifyTransportError(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "canceled"
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return "unexpected EOF"
+	}
+	var uerr *url.Error
+	if errors.As(err, &uerr) {
+		if uerr.Timeout() {
+			return "timeout"
+		}
+		if uerr.Err != nil {
+			var inner *url.Error
+			if errors.As(uerr.Err, &inner) {
+				return "invalid URL"
+			}
+		}
+	}
+	return "connection or transport failure"
+}
+
+// parseRetryAfter strictly parses RFC 9110 unsigned decimal delay-seconds (comparing against
+// maxRetryAfterSeconds BEFORE multiplying by time.Second to prevent int64 wrap, L07)
+// or an HTTP-date within the cap.
 func parseRetryAfter(val string, now time.Time) (time.Duration, bool) {
-	if secs, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && secs >= 0 {
+	s := strings.TrimSpace(val)
+	if s == "" {
+		return 0, false
+	}
+	isDigits := true
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			isDigits = false
+			break
+		}
+	}
+	if isDigits {
+		secs, err := strconv.ParseUint(s, 10, 64)
+		if err != nil || secs > maxRetryAfterSeconds {
+			return 0, false
+		}
 		return time.Duration(secs) * time.Second, true
 	}
-	if t, err := http.ParseTime(strings.TrimSpace(val)); err == nil {
+	if t, err := http.ParseTime(s); err == nil {
 		d := t.Sub(now)
 		if d < 0 {
 			d = 0
+		}
+		if d > time.Duration(maxRetryAfterSeconds)*time.Second {
+			return 0, false
 		}
 		return d, true
 	}

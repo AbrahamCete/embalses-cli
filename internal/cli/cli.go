@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 
@@ -43,6 +44,9 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	case "help", "-h", "--help":
 		if len(rest) > 1 {
 			return writeError(a.Stderr, effectiveHumanFlag(rest), &embalses.ValidationError{Message: "help accepts at most one command name"})
+		}
+		if len(rest) == 1 && !isKnownCommand(rest[0]) {
+			return writeError(a.Stderr, false, &embalses.ValidationError{Message: fmt.Sprintf("unknown help topic %q", rest[0])})
 		}
 		if err := a.printUsage(a.Stdout); err != nil {
 			return writeError(a.Stderr, false, fmt.Errorf("failed writing output: %w", err))
@@ -334,18 +338,40 @@ func (a *App) runHistory(ctx context.Context, args []string) int {
 	if *weeks < 0 || *weeks > 2500 {
 		return writeError(a.Stderr, *human, &embalses.ValidationError{Message: "--weeks must be between 0 and 2500"})
 	}
+	// M06: Reject explicitly empty --from= / --to= and validate calendar dates BEFORE any HTTP I/O.
+	var fromSet, toSet bool
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "from" {
+			fromSet = true
+		}
+		if f.Name == "to" {
+			toSet = true
+		}
+	})
+	fromVal := strings.TrimSpace(*from)
+	toVal := strings.TrimSpace(*to)
+	if fromSet && fromVal == "" {
+		return writeError(a.Stderr, *human, &embalses.ValidationError{Message: "--from must not be empty (expected YYYY-MM-DD)"})
+	}
+	if toSet && toVal == "" {
+		return writeError(a.Stderr, *human, &embalses.ValidationError{Message: "--to must not be empty (expected YYYY-MM-DD)"})
+	}
+	if _, _, err := embalses.ValidateDateRange(fromVal, toVal); err != nil {
+		return writeError(a.Stderr, *human, err)
+	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
 
-	res, err := a.Client.ResolveReservoir(reqCtx, pos[0])
+	// M05: Support historical-only numeric reservoir IDs missing from the current bulletin.
+	ref, err := a.Client.ResolveHistoryTarget(reqCtx, pos[0])
 	if err != nil {
 		return writeError(a.Stderr, *human, err)
 	}
-	hist, err := a.Client.History(reqCtx, res, embalses.HistoryOptions{
+	hist, err := a.Client.History(reqCtx, ref, embalses.HistoryOptions{
 		Weeks: *weeks,
-		From:  strings.TrimSpace(*from),
-		To:    strings.TrimSpace(*to),
+		From:  fromVal,
+		To:    toVal,
 	})
 	if err != nil {
 		return writeError(a.Stderr, *human, err)
@@ -524,40 +550,56 @@ func isBoolFlag(f *flag.Flag) bool {
 	return ok && bf.IsBoolFlag()
 }
 
+func isKnownCommand(name string) bool {
+	switch name {
+	case "summary", "basins", "list", "show", "history", "compare", "mcp", "version", "help":
+		return true
+	default:
+		return false
+	}
+}
+
+// effectiveHumanFlag shares Go's strconv.ParseBool semantics (case-insensitive TRUE/FALSE)
+// across error and success paths while stopping at "--" (L09).
 func effectiveHumanFlag(args []string) bool {
 	human := false
 	for _, a := range args {
 		if a == "--" {
 			break
 		}
-		switch a {
-		case "--human", "-human", "--human=true", "-human=true", "--human=1", "-human=1":
+		if a == "--human" || a == "-human" {
 			human = true
-		case "--human=false", "-human=false", "--human=0", "-human=0":
-			human = false
+			continue
+		}
+		if strings.HasPrefix(a, "--human=") || strings.HasPrefix(a, "-human=") {
+			val := a[strings.IndexByte(a, '=')+1:]
+			if b, err := strconv.ParseBool(val); err == nil {
+				human = b
+			}
 		}
 	}
 	return human
 }
 
 func (a *App) printUsage(w io.Writer) error {
-	_, err := fmt.Fprint(w, `embalses — MITECO Boletín Hidrológico Nacional (Spain water reservoirs, river basins, and historical reserves 1988-present)
+	_, err := fmt.Fprint(w, `embalses — MITECO Boletín Hidrológico Nacional (peninsular Spain reservoirs, river basins, and historical reserves 1988-present)
 
 Usage:
   embalses summary [--basin <name|id>] [--human] [--timeout <d>]
   embalses basins [--search <text>] [--human] [--timeout <d>]
-  embalses list [--basin <name|id>] [--use consuntivo|hidroelectrico] [--search <text>] [--sort <mode>] [--limit <n>] [--human] [--timeout <d>]
+  embalses list [--basin <name|id>] [--use consuntivo|hidroelectrico] [--search <text>] [--sort <mode>] [--limit <n=25|0>] [--human] [--timeout <d>]
   embalses show <reservoir> [--human] [--timeout <d>]
-  embalses history <reservoir> [--weeks <n>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--human] [--timeout <d>]
-  embalses compare <reservoir> [--years <1..35>] [--human] [--timeout <d>]
+  embalses history <reservoir> [--weeks <n=52|0>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--human] [--timeout <d>]
+  embalses compare <reservoir> [--years <n=10, 1..35>] [--human] [--timeout <d>]
   embalses mcp
   embalses version [--human]
-  embalses help
+  embalses help [command]
 
 Notes:
   - Output is JSON by default (stdout); pass --human for terminal tables/summaries.
-  - <reservoir> accepts an accent-insensitive reservoir name or numeric MITECO EMBALSE_ID.
-  - Water volumes are in hm³; hydroelectric energy (when applicable) is in GWh; dates are UTC.
+  - <reservoir> accepts an accent-insensitive name or numeric MITECO EMBALSE_ID (history also accepts retired historical IDs).
+  - Water volumes are in hm³; stored hydroelectric energy (when reported) is in GWh; dates are UTC.
+  - Defaults: list --limit 25 (0=all), history --weeks 52 (0=all in range), compare --years 10.
   - Exit codes: 0 OK, 1 upstream/network/output error, 2 usage/validation, 3 not found or ambiguous match.
 `)
 	return err

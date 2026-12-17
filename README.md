@@ -1,8 +1,8 @@
 # embalses-cli
 
-Zero-dependency Go CLI and read-only stdio MCP server for **MITECO's Boletín Hidrológico Nacional** — Spain's current water reserves across 375 reservoirs and 16 river basins, hydroelectric reserves (GWh), weekly historical series from 1988 to present, and same-week multi-year drought comparisons.
+Zero-dependency Go CLI and read-only stdio MCP server for **MITECO's Boletín Hidrológico Nacional** — Spain's peninsular water reserves across 375 reservoirs and 16 river basins, stored hydroelectric energy (GWh), weekly historical series from 1988 to present, and same-week multi-year drought comparisons.
 
-No API key, no account, no cookies, no browser automation, and zero external Go dependencies. Release archives ship `CGO_ENABLED=0` static binaries with embedded `time/tzdata`; local `go install` builds work out of the box and report their module version automatically.
+No API key, no account, no cookies, no browser automation, and zero external Go dependencies. Release archives ship `CGO_ENABLED=0` standalone binaries with no external Go dependencies (statically linked on Linux; linked only to standard OS libraries on macOS and Windows) and embedded `time/tzdata`; local `go install` builds work out of the box and report their module version automatically.
 
 ## Quick start
 
@@ -38,28 +38,28 @@ All commands output structured **JSON** to `stdout` by default; pass `--human` f
 | `embalses summary` | National or per-basin reserve summary + use breakdown | `--basin`, `--human`, `--timeout` |
 | `embalses basins [query]` | List Spain's 16 river basins with aggregated reserves | `--search`, `--human`, `--timeout` |
 | `embalses list [query]` | Filter & rank all 375 reservoirs | `--basin`, `--use`, `--search`, `--sort`, `--limit`, `--human` |
-| `embalses show <reservoir>` | Snapshot for one reservoir (incl. GWh if hydroelectric) | `--human`, `--timeout` |
-| `embalses history <reservoir>` | Deduplicated weekly time series (1988-present) | `--weeks`, `--from YYYY-MM-DD`, `--to YYYY-MM-DD`, `--human` |
-| `embalses compare <reservoir>` | Same-week multi-year comparison & 10-year anomaly | `--years 1..35`, `--human`, `--timeout` |
+| `embalses show <reservoir>` | Snapshot for one reservoir (incl. stored GWh whenever reported) | `--human`, `--timeout` |
+| `embalses history <reservoir>` | Deduplicated weekly time series (1988-present, incl. historical-only numeric IDs) | `--weeks` (default 52, 0 = all in range), `--from YYYY-MM-DD`, `--to YYYY-MM-DD`, `--human` |
+| `embalses compare <reservoir>` | Same-week multi-year comparison & anomaly (excluding inconsistent source years) | `--years 1..35` (default 10), `--human`, `--timeout` |
 | `embalses mcp` | Start the read-only stdio MCP server | — |
 | `embalses version` | Print CLI version | `--human` |
 
-`<reservoir>` accepts an accent-insensitive name (NFC/NFD safe) or numeric MITECO `EMBALSE_ID`. Ambiguous names return exit code `3` with the exact candidates and total match count instead of guessing.
+`<reservoir>` accepts an accent-insensitive name (NFC/NFD safe) or numeric MITECO `EMBALSE_ID`. Ambiguous names return exit code `3` with the exact candidates and total match count instead of guessing. For `history`, positive numeric IDs not present in the current bulletin fall back directly to MITECO's historical archive (`Embalses_Total`).
 
 ## Exit codes
 
 | Code | Meaning |
 | --- | --- |
 | `0` | Success |
-| `1` | Upstream, network, ArcGIS error, rate-limit (`403`/`429`), malformed response, or stdout write error |
-| `2` | Invalid arguments, flags, `--timeout <= 0`, or invalid loopback mirror URL |
+| `1` | Upstream, network, ArcGIS error, rate-limit (`403`/`429`), malformed/conflicting data, or stdout write error (e.g. `ENOSPC`) |
+| `2` | Invalid arguments, flags, calendar dates, `--timeout <= 0`, or invalid loopback mirror URL |
 | `3` | Reservoir, basin, or historical range not found — or ambiguous match |
 
-Errors are emitted on `stderr` as structured JSON by default (or sanitized plain text with `--human`).
+Errors are emitted on `stderr` as structured JSON by default (or sanitized plain text with `--human`). On Unix, writing to an already-closed stdout pipe follows standard Go/Unix `SIGPIPE` termination.
 
 ## MCP server (`embalses mcp`)
 
-`embalses mcp` runs a strictly read-only JSON-RPC 2.0 MCP server over stdio (`2025-06-18` and `2024-11-05`), enforcing lifecycle initialization, exact case-sensitive non-duplicate keys, UTF-8 validation, a 10 MiB per-line frame cap (draining oversized frames cleanly without terminating the stream), bounded concurrency (4 running / 16 in-flight), non-blocking `ping` and `notifications/cancelled`, and prompt shutdown on `SIGTERM`.
+`embalses mcp` runs a strictly read-only JSON-RPC 2.0 MCP server over stdio (`2025-06-18` and `2024-11-05`). It requires `initialize` before `tools/list` and `tools/call` (while preserving pre-init `ping` and tolerant readiness after `initialize`), enforces RFC 8259 JSON whitespace, exact case-sensitive non-duplicate keys, strict UTF-8 and integral validation, a 10 MiB per-line frame cap (draining oversized frames cleanly without terminating the stream), bounded concurrency (4 running / 16 in-flight) with explicit timeout tool errors on server-side deadlines, strict `notifications/cancelled` parsing, and prompt shutdown on `SIGTERM` even if stdout is stalled.
 
 ```json
 {
@@ -83,12 +83,13 @@ Exposed read-only tools (`readOnlyHint: true`, `destructiveHint: false`):
 
 ## Data source and honest limits
 
-- **Upstream source**: Public keyless ArcGIS REST FeatureServers published by **MITECO** (Ministerio para la Transición Ecológica y el Reto Demográfico — Boletín Hidrológico Nacional): `Embalses_Mapa` (current weekly bulletin, 375 reservoirs) and `Embalses_Total` (historical series since January 1988).
+- **Upstream source & peninsular coverage**: Public keyless ArcGIS REST FeatureServers published by **MITECO** (Ministerio para la Transición Ecológica y el Reto Demográfico — Boletín Hidrológico Nacional): `Embalses_Mapa` (current weekly bulletin, 375 peninsular reservoirs across 16 peninsular river basins) and `Embalses_Total` (weekly historical archive since January 1988, including historical-only numeric IDs). This reflects the official peninsular bulletin scope, not every impoundment in Spain.
 - **Weekly bulletin cadence**: MITECO publishes one weekly bulletin (typically Tuesdays). Dates are emitted in explicit UTC (`YYYY-MM-DD`).
-- **Duplicate-row deduplication**: MITECO's `Embalses_Total` layer occasionally contains duplicate rows for the same `(EMBALSE_ID, fecha)`; `embalses-cli` merges exact duplicates (reporting `duplicates_merged` in JSON) and fails explicitly with exit `1` if two duplicate rows report conflicting water volumes.
-- **No fabricated zeros**: Hydroelectric energy fields (`energy_actual_gwh`, `energy_total_gwh`, `energy_percent`) are omitted for `Consuntivo` reservoirs instead of reporting `0 GWh`. Upstream ArcGIS HTTP 200 `{"error": ...}` responses fail explicitly with exit `1`.
-- **Safety guards**: Blocks cross-origin and HTTPS→HTTP downgrade redirects; classifies `403`/`429` at headers without retrying; honors `503 Retry-After` within deadline bounds; caps response reads at 16 MiB.
-- **Loopback-only test override**: `EMBALSES_BASE_URL` accepts only loopback hosts (`localhost`, `127.0.0.1`, `::1`) without credentials, queries, or fragments, solely for local mock testing.
+- **Scoped duplicate-row deduplication**: MITECO's `Embalses_Total` layer occasionally contains duplicate rows for the same `(EMBALSE_ID, fecha)`. `embalses-cli` applies date bounds first (pushing UTC bounds to ArcGIS and paginating with deterministic OID tie-breaking), merges exact duplicates within the requested window (`duplicates_merged`), and fails explicitly with exit `1` if duplicate rows inside the requested window disagree on raw observation fields.
+- **Stored energy & no fabricated zeros**: Stored hydroelectric energy fields (`energy_actual_gwh`, `energy_total_gwh`, `energy_percent`) are emitted whenever MITECO reports a positive energy capacity (`energia_total > 0`), covering both `Hidroeléctrico` and energy-generating `Consuntivo` reservoirs, and preserving genuine `0 GWh` actual readings while omitting absent values and zero-capacity sentinels. Historical rows with positive water and zero capacity are preserved with `reserve_percent` omitted (`n/a` in `--human`) and a data-quality warning.
+- **Upstream historical data quality**: Certain historical weeks in MITECO's `Embalses_Total` (for example 2024 bulletin 50) have volume/percentage ratio mismatches. `embalses-cli` flags inconsistent source rows (`inconsistent_source_row`, `data_quality_issues`, `data_quality_warnings`) without silently altering values, and excludes unresolved inconsistent prior years from derived `compare` averages and anomalies (`excluded_inconsistent_years`).
+- **Safety guards**: Fails explicitly with exit `1` on ArcGIS HTTP 200 `{"error": ...}` or malformed payloads; blocks cross-origin and HTTPS→HTTP downgrade redirects (and treats malformed redirect targets as non-retryable without leaking raw URLs); classifies `403`/`429` at headers without retrying; honors bounded `503 Retry-After`; caps response reads at 16 MiB.
+- **Loopback-only test override**: `EMBALSES_BASE_URL` accepts only loopback hosts (`localhost` and loopback IPs such as `127.0.0.1` / `::1`) without credentials, queries, fragments, or empty ports, solely for local mock testing.
 
 ## Development and verification
 

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/AbrahamCete/embalses-cli/internal/embalses"
@@ -52,6 +53,15 @@ func newTestServer(t *testing.T) *httptest.Server {
 				]
 			}`))
 		case "/Embalses_Total/FeatureServer/0/query":
+			where := r.URL.Query().Get("where")
+			if strings.Contains(where, "boletin_anyo<2026") {
+				_, _ = w.Write([]byte(`{
+					"features": [
+						{"attributes": {"EMBALSE_ID": 93, "embalse_nombre": "Celemín", "ambito_id": 15, "ambito_nombre": "Guadalete-Barbate", "agua_actual": 25, "agua_total": 45, "Porcentaje_Reserva": 55.56, "Variacion_Reserva": 1, "fecha": 1765843200000, "boletin_anyo": 2025, "boletin_num": 50}}
+					]
+				}`))
+				return
+			}
 			_, _ = w.Write([]byte(`{
 				"features": [
 					{"attributes": {"EMBALSE_ID": 93, "embalse_nombre": "Celemín", "ambito_id": 15, "ambito_nombre": "Guadalete-Barbate", "agua_actual": 33, "agua_total": 45, "Porcentaje_Reserva": 73.33, "Variacion_Reserva": 2, "fecha": 1797292800000, "boletin_anyo": 2026, "boletin_num": 50}},
@@ -156,6 +166,152 @@ func TestCLICommandsAndValidation(t *testing.T) {
 		app := &App{Version: "0.1.0-test", Stdin: strings.NewReader(""), Stdout: failingWriter{}, Stderr: &stderr}
 		if code := app.Run(context.Background(), []string{"version"}); code != ExitUpstream || stderr.Len() == 0 {
 			t.Fatalf("stdout write failure must return ExitUpstream (1), got %d", code)
+		}
+	})
+}
+
+func TestCLIAuditRegressions(t *testing.T) {
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		switch r.URL.Path {
+		case "/Embalses_Mapa/FeatureServer/0/query":
+			_, _ = w.Write([]byte(`{
+				"features": [
+					{
+						"attributes": {
+							"EMBALSE_ID": 58, "embalse_nombre": "Bornos",
+							"ambito_id": 15, "ambito_nombre": "Guadalete-Barbate",
+							"agua_actual": 120, "agua_total": 200,
+							"Porcentaje_Reserva": 60, "Variacion_Reserva": 1, "Variacion_Porcentaje": 0.5,
+							"Uso": "Consuntivo", "electrico_flag": 0, "energia_actual": 10, "energia_total": 18, "Porcentaje_Energia": 55.56,
+							"fecha": 1797292800000, "boletin_anyo": 2026, "boletin_num": 50
+						}
+					},
+					{
+						"attributes": {
+							"EMBALSE_ID": 179, "embalse_nombre": "La Muela",
+							"ambito_id": 10, "ambito_nombre": "Júcar",
+							"agua_actual": 10, "agua_total": 20,
+							"Porcentaje_Reserva": 50, "Variacion_Reserva": 0, "Variacion_Porcentaje": 0,
+							"Uso": "Hidroeléctrico", "electrico_flag": 1, "energia_actual": null, "energia_total": 0,
+							"fecha": 1797292800000, "boletin_anyo": 2026, "boletin_num": 50
+						}
+					}
+				]
+			}`))
+		case "/Embalses_Total/FeatureServer/0":
+			_, _ = w.Write([]byte(`{"objectIdField":"OBJECTID"}`))
+		case "/Embalses_Total/FeatureServer/0/query":
+			where := r.URL.Query().Get("where")
+			switch {
+			case strings.Contains(where, "EMBALSE_ID=83"):
+				_, _ = w.Write([]byte(`{
+					"features": [
+						{"attributes": {"OBJECTID": 1, "EMBALSE_ID": 83, "embalse_nombre": "Castilseras", "ambito_id": 4, "ambito_nombre": "Guadiana", "agua_actual": 5, "agua_total": 5, "Porcentaje_Reserva": 100, "Variacion_Reserva": 0, "fecha": 1481587200000, "boletin_anyo": 2016, "boletin_num": 50}}
+					]
+				}`))
+			case strings.Contains(where, "EMBALSE_ID=126"):
+				_, _ = w.Write([]byte(`{
+					"features": [
+						{"attributes": {"OBJECTID": 2, "EMBALSE_ID": 126, "embalse_nombre": "El Naranjero", "ambito_id": 10, "ambito_nombre": "Júcar", "agua_actual": 18, "agua_total": 0, "Porcentaje_Reserva": null, "Variacion_Reserva": null, "fecha": 642729600000, "boletin_anyo": 1990, "boletin_num": 20}}
+					]
+				}`))
+			case strings.Contains(where, "EMBALSE_ID=179"):
+				_, _ = w.Write([]byte(`{
+					"features": [
+						{"attributes": {"OBJECTID": 3, "EMBALSE_ID": 179, "embalse_nombre": "La Muela", "ambito_id": 10, "ambito_nombre": "Júcar", "agua_actual": 13, "agua_total": 20, "Porcentaje_Reserva": 65, "Variacion_Reserva": 1, "fecha": 1765843200000, "boletin_anyo": 2025, "boletin_num": 50}},
+						{"attributes": {"OBJECTID": 4, "EMBALSE_ID": 179, "embalse_nombre": "La Muela", "ambito_id": 10, "ambito_nombre": "Júcar", "agua_actual": 11, "agua_total": 20, "Porcentaje_Reserva": 85, "Variacion_Reserva": 3, "fecha": 1733788800000, "boletin_anyo": 2024, "boletin_num": 50}}
+					]
+				}`))
+			default:
+				_, _ = w.Write([]byte(`{"features":[]}`))
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	t.Run("H02 consumptive reservoir displays energy in human mode", func(t *testing.T) {
+		code, out, errOut := runTestCLI(t, srv, "show", "58", "--human")
+		if code != ExitOK || errOut != "" {
+			t.Fatalf("show 58 failed: code=%d err=%q", code, errOut)
+		}
+		if !strings.Contains(out, "Energy:") || !strings.Contains(out, "10.00 / 18.00 GWh (55.56%)") {
+			t.Fatalf("expected Consuntivo energy line in human output, got:\n%s", out)
+		}
+	})
+
+	t.Run("M05 historical-only reservoir ID works in history", func(t *testing.T) {
+		code, out, errOut := runTestCLI(t, srv, "history", "83", "--from", "2016-12-13", "--to", "2016-12-13", "--human")
+		if code != ExitOK || errOut != "" {
+			t.Fatalf("history 83 failed: code=%d err=%q", code, errOut)
+		}
+		if !strings.Contains(out, "Castilseras") || !strings.Contains(out, "2016-12-13") {
+			t.Fatalf("expected Castilseras historical output, got:\n%s", out)
+		}
+	})
+
+	t.Run("M03 zero-capacity historical observation preserved with n/a and warning", func(t *testing.T) {
+		code, out, errOut := runTestCLI(t, srv, "history", "126", "--from", "1990-05-15", "--to", "1990-05-15", "--human")
+		if code != ExitOK || errOut != "" {
+			t.Fatalf("history 126 failed: code=%d err=%q", code, errOut)
+		}
+		if !strings.Contains(out, "n/a") || !strings.Contains(out, "Warning:") {
+			t.Fatalf("expected n/a percentage and Warning in human output, got:\n%s", out)
+		}
+	})
+
+	t.Run("H03 inconsistent historical year marked and excluded in compare", func(t *testing.T) {
+		code, out, errOut := runTestCLI(t, srv, "compare", "179", "--years", "2", "--human")
+		if code != ExitOK || errOut != "" {
+			t.Fatalf("compare 179 failed: code=%d err=%q", code, errOut)
+		}
+		if !strings.Contains(out, "Excluded inconsistent source years:") || !strings.Contains(out, "2024") || !strings.Contains(out, "Warning:") {
+			t.Fatalf("expected excluded inconsistent year and warning in compare output, got:\n%s", out)
+		}
+	})
+
+	t.Run("M06 invalid or explicitly empty date bounds fail before any HTTP I/O", func(t *testing.T) {
+		before := hits.Load()
+		cases := [][]string{
+			{"history", "58", "--from", "2026-02-30"},
+			{"history", "58", "--from="},
+			{"history", "58", "--to="},
+			{"history", "58", "--from", "2026-12-15", "--to", "2026-01-01"},
+		}
+		for _, args := range cases {
+			code, _, _ := runTestCLI(t, srv, args...)
+			if code != ExitUsage {
+				t.Fatalf("args %v: got exit %d, want ExitUsage (2)", args, code)
+			}
+		}
+		if after := hits.Load(); after != before {
+			t.Fatalf("expected 0 HTTP requests on invalid history dates, got %d", after-before)
+		}
+	})
+
+	t.Run("L09 uppercase boolean --human parity and help validation", func(t *testing.T) {
+		code, _, errOut := runTestCLI(t, srv, "version", "--human=TRUE", "--bad")
+		if code != ExitUsage || strings.HasPrefix(strings.TrimSpace(errOut), "{") {
+			t.Fatalf("expected plain text error for --human=TRUE --bad, code=%d err=%q", code, errOut)
+		}
+
+		code, _, errOut = runTestCLI(t, srv, "version", "--human", "--human=FALSE", "--bad")
+		if code != ExitUsage || !strings.HasPrefix(strings.TrimSpace(errOut), "{") {
+			t.Fatalf("expected JSON error for --human --human=FALSE --bad, code=%d err=%q", code, errOut)
+		}
+
+		for _, args := range [][]string{{"help", "--bad"}, {"help", "made-up"}, {"help", "summary", "extra"}} {
+			if code, _, _ := runTestCLI(t, srv, args...); code != ExitUsage {
+				t.Fatalf("args %v: got exit %d, want ExitUsage (2)", args, code)
+			}
+		}
+
+		code, out, errOut := runTestCLI(t, srv, "help", "history")
+		if code != ExitOK || errOut != "" || !strings.Contains(out, "--weeks 52") {
+			t.Fatalf("help history failed: code=%d err=%q out=%q", code, errOut, out)
 		}
 	})
 }
